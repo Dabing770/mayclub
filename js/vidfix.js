@@ -35,6 +35,7 @@
   Reader.prototype.u32 = function (p) { return this.dv.getUint32(p); };
   Reader.prototype.i32 = function (p) { return this.dv.getInt32(p); };
   Reader.prototype.u64 = function (p) { return this.dv.getUint32(p) * 4294967296 + this.dv.getUint32(p + 4); };
+  Reader.prototype.i64 = function (p) { return this.dv.getInt32(p) * 4294967296 + this.dv.getUint32(p + 4); };
   Reader.prototype.boxes = function (start, end) {
     var list = [], p = start;
     while (p + 8 <= end) {
@@ -94,6 +95,19 @@
     if (v) { dv.setUint32(at, Math.floor(dur / 4294967296)); dv.setUint32(at + 4, dur >>> 0); }
     else dv.setUint32(at, Math.min(dur, 0xffffffff));
     return out;
+  }
+
+  /* 原 edts 里第一段真正播放的内容：它前面的空白（movie 时间单位）和从哪个媒体时刻开始播 */
+  function firstEdit(R, tk) {
+    var edts = pick(tk, 'edts'), elst = edts && pick(R.kids(edts), 'elst');
+    if (!elst) return null;
+    var v = R.u8[elst.body], n = R.u32(elst.body + 4), q = elst.body + 8, step = v ? 20 : 12, empty = 0;
+    for (var i = 0; i < n && q + step <= elst.end; i++, q += step) {
+      var dur = v ? R.u64(q) : R.u32(q), mt = v ? R.i64(q + 8) : R.i32(q + 4);
+      if (mt < 0) empty += dur;
+      else return { empty: empty, mt: mt };
+    }
+    return null;
   }
 
   function fixMp4(u8) {
@@ -176,15 +190,26 @@
     var trackOf = {};
     tracks.forEach(function (t) { trackOf[t.trak.start] = t; });
 
+    /* 每条轨道第一个采样在原片里什么时候开始播（秒）。
+       分片里的 tfdt 是轨道时间轴上的绝对时刻，重新封装后采样一律从 0 开始，
+       所以要换算成「开头空白」；原 moov 里已经有 edts（空白段、跳过 AAC 预滚等）就照它算。
+       最后几条轨道一起减去最早的那条：录制时间戳整体不从 0 开始时，也不会多出一大段空白。 */
+    tracks.forEach(function (t) {
+      t.start = t.start || 0;
+      var ed = firstEdit(R, t.tk);
+      t.skip = ed ? Math.max(0, ed.mt - t.start) : 0;   /* 开头跳过的媒体时长，轨道时间单位 */
+      t.sec0 = ed ? ed.empty / mvTs + Math.max(0, t.start - ed.mt) / t.ts : t.start / t.ts;
+    });
+    var minSec = Math.min.apply(null, tracks.map(function (t) { return t.sec0; }));
+
     /* 每条轨道按 0.5 秒切块，块按时间交错写进 mdat，边下边播也顺 */
     var chunks = [], movieDur = 0;
     tracks.forEach(function (t, ti) {
       var time = 0, cur = null;
-      t.start = t.start || 0;
       t.chunks = [];
       t.samples.forEach(function (s) {
         if (!cur || time - cur.time >= t.ts / 2) {
-          cur = { time: time, sec: (t.start + time) / t.ts, ti: ti, samples: [], size: 0, offset: 0 };
+          cur = { time: time, sec: t.sec0 + (time - t.skip) / t.ts, ti: ti, samples: [], size: 0, offset: 0 };
           t.chunks.push(cur);
           chunks.push(cur);
         }
@@ -193,8 +218,9 @@
         time += s.dur;
       });
       t.mediaDur = time;
-      t.lead = Math.round(t.start * mvTs / t.ts);        /* 轨道开头的空白，movie 时间单位 */
-      t.movieDur = Math.round(time * mvTs / t.ts);
+      if (t.skip >= time) t.skip = 0;
+      t.lead = Math.round((t.sec0 - minSec) * mvTs);    /* 轨道开头的空白，movie 时间单位 */
+      t.movieDur = Math.round((time - t.skip) * mvTs / t.ts);
       movieDur = Math.max(movieDur, t.lead + t.movieDur);
     });
     if (!movieDur) throw new Error('mp4: zero duration');
@@ -232,14 +258,17 @@
         if (b.type === 'minf') return box('minf', mi);
         return R.raw(b);
       });
-      var hasEdts = !!pick(t.tk, 'edts'), parts = [];
+      var parts = [];
       t.tk.forEach(function (b) {
         if (b.type === 'tkhd') {
           parts.push(withDuration(R, b, t.lead + t.movieDur));
-          if (!hasEdts && t.lead) {
-            /* 开头空一段再播（音视频起点不一样时保持对齐） */
-            parts.push(box('edts', [fullBox('elst', 0, 0, [u32s([2, t.lead, -1, 0x10000, t.movieDur, 0, 0x10000])])]));
-          }
+          /* 开头空一段再播（音视频起点不一样时保持对齐），再跳过要跳的部分 */
+          var el = [];
+          if (t.lead) el.push(t.lead, -1, 0x10000);
+          if (t.lead || t.skip) el.push(t.movieDur, t.skip, 0x10000);
+          if (el.length) parts.push(box('edts', [fullBox('elst', 0, 0, [u32s([el.length / 3].concat(el))])]));
+        } else if (b.type === 'edts') {
+          /* 原 edts 是按分片时间轴写的（时长常常还是 0），上面已经换算重写 */
         } else if (b.type === 'mdia') parts.push(box('mdia', md));
         else parts.push(R.raw(b));
       });

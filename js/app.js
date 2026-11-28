@@ -18,6 +18,11 @@
     yuexin: { name: '月薪喵', hue: 52, h: 104, img: 'assets/characters/yuexin.webp' }
   };
 
+  /* 安卓和微信内置浏览器存文件的方式跟 iPhone 不一样，存相册面板的按钮和提示要分开写 */
+  var UA = navigator.userAgent || '';
+  var IS_ANDROID = /Android/i.test(UA);
+  var IN_WECHAT = /MicroMessenger/i.test(UA);
+
   /* 店名、盖章固定，不进存档 */
   var CLUB_CN = 'May Club', LOGO_MARK = 'MC', STAMP_TEXT = 'May';
   var TICKET_TITLE = '玖璃专属结单小票';
@@ -696,6 +701,15 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2200);
   }
+  /* 页面在后台时弹的提示用户看不到，等切回来再弹 */
+  function toastWhenVisible(msg) {
+    if (!document.hidden) { toast(msg); return; }
+    document.addEventListener('visibilitychange', function show() {
+      if (document.hidden) return;
+      document.removeEventListener('visibilitychange', show);
+      toast(msg);
+    });
+  }
 
   /* ---------- 状态存取 ----------
      存档带版本号 v；图片不进 localStorage（在 IndexedDB），下单时间不存（每次打开取当前时间）。 */
@@ -1072,13 +1086,34 @@
     refreshBgmUI();
   }
 
+  function resumeCtx(ctx) {
+    try {
+      if (ctx && ctx.state === 'suspended' && ctx.resume) {
+        var r = ctx.resume();
+        if (r && r.catch) r.catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  /* iPhone Safari 只允许在「点按钮的那一下」里启动 AudioContext。
+     截小票要等几百毫秒，等开录时再建，音频就一直是暂停状态，录出来的视频没有 BGM（甚至录不出来）。
+     所以点「存视频」时先同步建好并启动，开录时再接上音源。 */
+  function primeBgmForRecord() {
+    stopBgmForRecord();
+    if (!bgmBuffer) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try { bgmCtx = new AC(); resumeCtx(bgmCtx); } catch (e) { bgmCtx = null; }
+  }
+
   function startBgmForRecord() {
-    if (!bgmBuffer) return null;
+    if (!bgmBuffer) { stopBgmForRecord(); return null; }
     pausePreview(); refreshBgmUI();
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
     try {
-      bgmCtx = new AC();
+      if (!bgmCtx) bgmCtx = new AC();
+      resumeCtx(bgmCtx);
       bgmDest = bgmCtx.createMediaStreamDestination();
       bgmSource = bgmCtx.createBufferSource();
       bgmSource.buffer = bgmBuffer;
@@ -1088,7 +1123,7 @@
       bgmSource.connect(gain); gain.connect(bgmDest);
       bgmSource.start();
       return bgmDest.stream;
-    } catch (e) { bgmCtx = bgmDest = bgmSource = null; return null; }
+    } catch (e) { stopBgmForRecord(); return null; }
   }
 
   function stopBgmForRecord() {
@@ -1100,16 +1135,61 @@
 
   var saveObj = null;
 
-  function closeSheet() {
-    $('#saveSheet').hidden = true;
+  function resetSheet() {
     $('#saveStage').innerHTML = '';
     $('#saveShare').hidden = true;
     $('#saveOpen').hidden = true;
     if (saveObj) { URL.revokeObjectURL(saveObj.url); saveObj = null; }
   }
 
-  function showSave(blob, name, kind) {
-    closeSheet();
+  /* 安卓返回键 / 返回手势：面板开着时先关面板，而不是直接退出页面（刚录好的视频就没了）。
+     打开面板时压一条历史记录，按返回就只是把它弹掉 */
+  var sheetInHistory = false;
+  function pushSheetHistory() {
+    if (sheetInHistory || !window.history || !history.pushState) return;
+    try { history.pushState({ mcSaveSheet: 1 }, ''); sheetInHistory = true; } catch (e) {}
+  }
+  window.addEventListener('popstate', function () {
+    if (!sheetInHistory) return;
+    sheetInHistory = false;
+    if (!$('#saveSheet').hidden) closeSheet();
+  });
+
+  function closeSheet() {
+    $('#saveSheet').hidden = true;
+    resetSheet();
+    /* 用 × / 点空白关的：把打开时压的那条历史记录退掉 */
+    if (sheetInHistory) { sheetInHistory = false; history.back(); }
+  }
+
+  /* 带 BGM 的视频先试着有声播放；浏览器不让自动出声（iPhone 基本都不让）就静音播，
+     再在画面上放一个「点这里听 BGM」，免得以为视频没录上声音 */
+  function playPreviewVideo(el, stage) {
+    function muted() {
+      el.muted = true;
+      var p2 = el.play();
+      if (p2 && p2.catch) p2.catch(function () {});
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'save-unmute';
+      btn.textContent = '点这里听 BGM';
+      btn.onclick = function () {
+        el.muted = false;
+        var p3 = el.play();
+        if (p3 && p3.catch) p3.catch(function () {});
+      };
+      el.addEventListener('volumechange', function () { if (!el.muted && btn.parentNode) btn.parentNode.removeChild(btn); });
+      stage.appendChild(btn);
+    }
+    el.muted = false;
+    try {
+      var p = el.play();
+      if (p && p.catch) p.catch(function () { if (stage.contains(el)) muted(); });   /* 面板已关就不管了 */
+    } catch (e) { muted(); }
+  }
+
+  function showSave(blob, name, kind, hasAudio) {
+    resetSheet();   /* 面板可能已经开着（连着存了两次），只清内容，不动历史记录 */
     var url = URL.createObjectURL(blob);
     saveObj = { url: url, blob: blob, name: name };
     var stage = $('#saveStage');
@@ -1117,34 +1197,54 @@
     var el;
     if (kind === 'video') {
       el = document.createElement('video');
-      el.src = url; el.controls = true; el.loop = true; el.muted = true;
-      el.playsInline = true; el.autoplay = true; el.setAttribute('playsinline', '');
+      el.src = url; el.controls = true; el.loop = true;
+      el.playsInline = true; el.setAttribute('playsinline', '');
+      if (!hasAudio) { el.muted = true; el.autoplay = true; }
     } else {
       el = document.createElement('img');
       el.src = url; el.alt = '结单小票';
     }
     stage.appendChild(el);
+    if (kind === 'video' && hasAudio) playPreviewVideo(el, stage);
 
     var file = null;
     try { file = new File([blob], name, { type: blob.type || 'application/octet-stream' }); } catch (e) { file = null; }
     var canShare = !!(navigator.canShare && file && navigator.canShare({ files: [file] }));
     $('#saveShare').hidden = !canShare;
-    $('#saveOpen').hidden = kind !== 'video';
+    /* 安卓上用不着「新窗口打开」：存文件直接下载；装到桌面的网页应用里新窗口还可能打不开这个临时地址 */
+    $('#saveOpen').hidden = kind !== 'video' || IS_ANDROID;
     var isMp4 = /mp4/i.test(blob.type || '');
-    $('#saveTip').textContent = kind === 'video'
-      ? (!isMp4
-          ? 'WebM 格式（这个浏览器录不了 MP4），部分手机相册打不开 WebM；需要 MP4 请用 Chrome 或 Safari 再存一次，或先「下载文件」。'
-          : canShare
-          ? 'MP4 格式（H.264），点「保存到相册」调起系统面板选「存储视频」即可。'
-          : 'MP4 格式（H.264，相册可直接读）。点「新窗口打开」用系统分享存进相册，或「下载文件」。')
-      : (canShare
-          ? '长按上方图片，选「存储图像／保存图片」就能进相册；也可以点「保存到相册」。'
-          : '长按上方图片，选「存储图像／保存图片」即可存进相册；电脑上点「下载文件」。');
+    var tip;
+    if (IN_WECHAT) {
+      tip = '微信里存不了文件：点右上角「···」选「在浏览器打开」，再存一次。';
+    } else if (IS_ANDROID) {
+      /* 安卓的分享面板里没有「存到相册」，存文件靠下载；下载的文件在「下载 / Download」文件夹，相册一般能看到 */
+      tip = kind === 'video'
+        ? (isMp4 ? 'MP4 视频。' : 'WebM 视频（这台手机录不了 MP4），安卓相册一般能直接播放。') +
+          '点「保存到手机」，会存进「下载 / Download」文件夹，相册里一般能看到' +
+          (canShare ? '；点「分享」可以直接发给别的应用。' : '。')
+        : '点「保存到手机」，会存进「下载 / Download」文件夹，相册里一般能看到；也可以长按图片选「下载图片」。';
+    } else {
+      tip = kind === 'video'
+        ? (!isMp4
+            ? 'WebM 格式（这个浏览器录不了 MP4），部分手机相册打不开 WebM；需要 MP4 请用 Chrome 或 Safari 再存一次，或先「下载文件」。'
+            : canShare
+            ? 'MP4 格式（H.264），点「保存到相册」调起系统面板选「存储视频」即可。'
+            : 'MP4 格式（H.264，相册可直接读）。点「新窗口打开」用系统分享存进相册，或「下载文件」。')
+        : (canShare
+            ? '长按上方图片，选「存储图像／保存图片」就能进相册；也可以点「保存到相册」。'
+            : '长按上方图片，选「存储图像／保存图片」即可存进相册；电脑上点「下载文件」。');
+    }
+    $('#saveTip').textContent = tip;
+    if ($('#saveSheet').hidden) pushSheetHistory();
     $('#saveSheet').hidden = false;
 
     $('#saveShare').onclick = function () {
       if (!canShare || !file) return;
-      navigator.share({ files: [file], title: '结单小票 · ' + (state.no || '') }).catch(function () {});
+      navigator.share({ files: [file], title: '结单小票 · ' + (state.no || '') }).catch(function (e) {
+        if (e && e.name === 'AbortError') return;   /* 用户自己关掉了分享面板 */
+        toast('没能调起系统分享，试试「' + $('#saveDownload').textContent + '」');
+      });
     };
     $('#saveOpen').onclick = function () {
       if (!saveObj) return;
@@ -1155,6 +1255,7 @@
       var a = document.createElement('a');
       a.href = saveObj.url; a.download = saveObj.name;
       document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      if (IS_ANDROID && !IN_WECHAT) toast('开始保存，存好后在「下载 / Download」里能找到');
     };
   }
 
@@ -1170,8 +1271,18 @@
     var slotTop = Math.round(slotH * 0.3);
     var slotBottom = slotTop + slotH;
     var H = slotBottom + gap + ph + mb;
+    /* 录视频时限制画面大小（timing.maxSide 长边、timing.maxPixels 总像素）：手机硬件编码器有尺寸上限，
+       点单多的长小票截图很高，最容易超，超了就录不出来。画布按比例缩小，画的时候坐标照旧 */
+    var k = 1;
+    if (timing.maxSide) k = Math.min(k, timing.maxSide / Math.max(W, H));
+    if (timing.maxPixels) k = Math.min(k, Math.sqrt(timing.maxPixels / (W * H)));
+    var CW = Math.round(W * k), CH = Math.round(H * k);
+    /* H.264 要求宽高都是偶数；小票截图宽高跟着屏幕走，可能是奇数（实测录出过 934×1519），
+       手机上的硬件编码器遇到奇数尺寸可能直接录失败，这里补 1 像素 */
+    CW += CW % 2; CH += CH % 2;
+    var kx = CW / W, ky = CH / H;
     var cv = document.createElement('canvas');
-    cv.width = W; cv.height = H;
+    cv.width = CW; cv.height = CH;
     var ctx = cv.getContext('2d');
     var feed = timing.feed || 1500, hold = timing.hold || 420,
         tearMs = timing.tear || 860, tail = timing.tail || 320;
@@ -1179,7 +1290,7 @@
 
     function draw(t) {
       var hue = state.hue || 0;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.setTransform(kx, 0, 0, ky, 0, 0);
       var g = ctx.createLinearGradient(0, 0, 0, H);
       g.addColorStop(0, 'hsl(' + hue + ', 34%, 94%)');
       g.addColorStop(1, 'hsl(' + hue + ', 26%, 99%)');
@@ -1198,8 +1309,9 @@
       ctx.translate(W / 2, topY + ph * 0.05 - lift);
       ctx.rotate(rot * Math.PI / 180);
       ctx.shadowColor = 'rgba(70,45,30,' + (0.10 + 0.16 * q) + ')';
-      ctx.shadowBlur = 9 + 18 * q;
-      ctx.shadowOffsetY = 4 + 9 * q;
+      /* 阴影不跟着画布缩放走，手动按比例缩 */
+      ctx.shadowBlur = (9 + 18 * q) * kx;
+      ctx.shadowOffsetY = (4 + 9 * q) * ky;
       ctx.drawImage(base, -pw / 2, -ph * 0.05, pw, ph);
       if (hero) {
         try {
@@ -1248,10 +1360,31 @@
       canvas.toBlob(function (blob) {
         if (!blob) { toast('生成失败，试试直接截图'); exporting = false; return; }
         showSave(blob, '小票-' + (state.no || 'receipt') + '.png', 'image');
-        toast('图片好了，长按存进相册');
+        toast(IS_ANDROID ? '图片好了，点「保存到手机」' : '图片好了，长按存进相册');
         exporting = false;
       }, 'image/png');
     }).catch(function () { toast('生成失败，可长按小票保存'); exporting = false; });
+  }
+
+  /* 录完先在页面里试读一下有没有画面：有的安卓机硬件编码器出了问题不报错，只录出声音。
+     读不出来（超时）就不拦着，照常给保存 */
+  function hasPicture(blob) {
+    return new Promise(function (resolve) {
+      var v = document.createElement('video'), url = URL.createObjectURL(blob), done = false;
+      var timer = setTimeout(function () { end(true); }, 2500);
+      function end(ok) {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        v.removeAttribute('src');
+        try { v.load(); } catch (e) {}
+        URL.revokeObjectURL(url);
+        resolve(ok);
+      }
+      v.muted = true; v.preload = 'metadata';
+      v.onloadedmetadata = function () { end(v.videoWidth > 0); };
+      v.onerror = function () { end(false); };
+      v.src = url;
+    });
   }
 
   function saveVideo() {
@@ -1261,12 +1394,11 @@
       return;
     }
     exporting = true;
-    toast('正在录视频，约 8 秒…');
+    primeBgmForRecord();
+    toast('正在录视频，约 8 秒，先别切走…');
     slipCanvas(2).then(function (base) {
       var hero = heroOverlay(2);
       if (hero && hero.gif) base.getContext('2d').clearRect(hero.x, hero.y, hero.w, hero.h);
-      /* 视频比动图长：出纸放慢，撕下后多停几秒（GIF 角色继续动、BGM 继续放），共约 8 秒 */
-      var st = makeStage(base, hero, { feed: 2400, hold: 900, tear: 900, tail: 3800 });
       /* 优先 MP4(H.264)，相册、微信、剪辑软件都能直接读；WebM 只作兜底。
          音乐优先 AAC(mp4a.40.2)：Chrome 默认给 MP4 配 Opus，旧 iPhone 等会没声音或打不开 */
       var mimes = [
@@ -1278,39 +1410,101 @@
         'video/webm;codecs=vp9',
         'video/webm;codecs=vp8',
         'video/webm'
-      ];
-      var mime = mimes.filter(function (m) { return MediaRecorder.isTypeSupported(m); })[0];
-      if (!mime) { toast('这台浏览器不支持录视频'); exporting = false; return; }
-      var stream = st.canvas.captureStream(30);
-      var audioStream = startBgmForRecord();
-      if (audioStream) audioStream.getAudioTracks().forEach(function (tr) { stream.addTrack(tr); });
-      var rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 });
-      var chunks = [];
-      rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
-      rec.onstop = function () {
-        stopBgmForRecord();
-        st.canvas.width = st.canvas.height = 0;
-        var mp4 = mime.indexOf('mp4') > -1;
-        var recMs = performance.now() - t0;
+      ].filter(function (m) { return MediaRecorder.isTypeSupported(m); });
+      if (!mimes.length) { stopBgmForRecord(); toast('这台浏览器不支持录视频'); exporting = false; return; }
+      /* MP4 录失败时换 WebM 再录一次：WebM 是浏览器自带的软件编码，不受手机硬件编码器限制 */
+      var webm = mimes[0].indexOf('mp4') > -1 ? mimes.filter(function (m) { return m.indexOf('webm') > -1; })[0] : null;
+      recordVideo(base, hero, mimes[0], webm || null);
+    }).catch(function () { stopBgmForRecord(); toast('生成失败'); exporting = false; });
+  }
+
+  /* 录一次视频。录失败（报错、录出空文件、安卓上只有声音没画面）且有 fallback 格式时，自动换格式重录一次。
+     fps：默认 60 帧，出纸、撕纸的动作更顺；captureStream(60) 最多每秒取 60 帧，90 / 120Hz 高刷屏也只录 60 帧。
+     换 WebM 重录时用 30 帧：走的是软件编码，多半是性能弱或硬件编码出问题的手机，先保证录得出来 */
+  function recordVideo(base, hero, mime, fallback, fps) {
+    fps = fps || 60;
+    var mp4 = mime.indexOf('mp4') > -1;
+    /* 视频比动图长：出纸放慢，撕下后多停几秒（GIF 角色继续动、BGM 继续放），共约 8 秒。
+       画面大小：安卓的硬件编码器常见上限是 1920×1080 且不一定认竖屏，长宽都压到 1080 以内最稳；
+       其他平台长边 1920、总像素不超过 1080p */
+    var st = makeStage(base, hero, {
+      feed: 2400, hold: 900, tear: 900, tail: 3800,
+      maxSide: IS_ANDROID ? 1080 : 1920, maxPixels: 1920 * 1088
+    });
+    var stream = st.canvas.captureStream(fps);
+    var audioStream = startBgmForRecord();
+    if (audioStream) audioStream.getAudioTracks().forEach(function (tr) { stream.addTrack(tr); });
+    var chunks = [], failed = false, interrupted = false, drawnAll = false, rec = null, t0 = 0;
+
+    function cleanup() {
+      document.removeEventListener('visibilitychange', onHide);
+      stopBgmForRecord();
+      stream.getTracks().forEach(function (tr) { tr.stop(); });
+      st.canvas.width = st.canvas.height = 0;
+    }
+    function giveUp(msg) { toast(msg || '视频没录成功，可以先存图片或动图'); exporting = false; }
+    function retryOrGiveUp() {
+      if (!fallback) { giveUp(); return; }
+      toast('MP4 没录成功，换 WebM 格式再录一次…');
+      try { recordVideo(base, hero, fallback, null, 30); }
+      catch (e) { stopBgmForRecord(); giveUp('生成失败'); }
+    }
+    /* 动画靠 requestAnimationFrame 推进，切到别的应用 / 锁屏后就停了，录出来会卡在半截好几秒。
+       一切走就停掉这次录制，回来提示重录 */
+    function onHide() {
+      if (!document.hidden || drawnAll || !rec || rec.state === 'inactive') return;   /* 动画已经录完就不算 */
+      interrupted = true;
+      rec.stop();
+    }
+    function onStop() {
+      cleanup();
+      var recMs = performance.now() - t0;
+      if (interrupted) {
+        toastWhenVisible('录视频时切走了，没录完整，再点一次「存视频」');
+        exporting = false;
+        return;
+      }
+      /* 文件类型只写 video/mp4 / video/webm：带 codecs 参数的类型，安卓 Chrome 的系统分享会直接拒收，
+         「保存到相册」点了没反应 */
+      var raw = new Blob(chunks, { type: mp4 ? 'video/mp4' : 'video/webm' });
+      if (failed || !raw.size) { retryOrGiveUp(); return; }
+      (IS_ANDROID ? hasPicture(raw) : Promise.resolve(true)).then(function (ok) {
+        if (!ok) { retryOrGiveUp(); return; }
         /* 录出来的文件不带正确时长，别人下载后相册会显示 0 秒；先修好再给保存 */
-        fixVideo(new Blob(chunks, { type: mime }), recMs).then(function (blob) {
-          showSave(blob, '小票-' + (state.no || 'receipt') + (mp4 ? '.mp4' : '.webm'), 'video');
-          toast(mp4 ? '视频好了，点保存到相册' : '视频好了，长按存进相册');
+        return fixVideo(raw, recMs).then(function (blob) {
+          showSave(blob, '小票-' + (state.no || 'receipt') + (mp4 ? '.mp4' : '.webm'), 'video', !!audioStream);
+          toast(IS_ANDROID ? '视频好了，点「保存到手机」' : mp4 ? '视频好了，点保存到相册' : '视频好了，点「下载文件」保存');
           exporting = false;
         });
-      };
+      }).catch(function () { giveUp('生成失败'); });
+    }
+
+    try {
+      /* 码率按「画面像素 × 帧数」给，每个像素分到的码率和原来 30 帧、4Mbps 时一样（约 0.095 bit）：
+         电脑上 934×1520、60 帧约 8Mbps；安卓画面小（约 514×1080），约 3Mbps，文件不会白白变大。
+         实测 60 帧压到 4Mbps 时纸张移动那段字会糊 */
+      var bps = Math.round(Math.max(2e6, Math.min(8e6, st.canvas.width * st.canvas.height * fps * 0.095)));
+      rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps });
+      rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
+      rec.onerror = function () { failed = true; };
+      rec.onstop = onStop;
       rec.start();
-      var t0 = performance.now();
-      (function loop() {
-        var t = performance.now() - t0;
-        st.draw(Math.min(t, st.total));
-        if (t < st.total) requestAnimationFrame(loop);
-        else setTimeout(function () {
-          rec.stop();
-          stream.getTracks().forEach(function (tr) { tr.stop(); });
-        }, 140);
-      })();
-    }).catch(function () { toast('生成失败'); exporting = false; });
+    } catch (e) {
+      /* 有的浏览器在这一步就说不支持（比如硬件编码器起不来） */
+      cleanup();
+      retryOrGiveUp();
+      return;
+    }
+    t0 = performance.now();
+    document.addEventListener('visibilitychange', onHide);
+    onHide();   /* 截图那几百毫秒里就已经切走了 */
+    (function loop() {
+      if (rec.state === 'inactive') return;   /* 录制出错提前停了 */
+      var t = performance.now() - t0;
+      st.draw(Math.min(t, st.total));
+      if (t < st.total) requestAnimationFrame(loop);
+      else { drawnAll = true; setTimeout(function () { if (rec.state !== 'inactive') rec.stop(); }, 140); }
+    })();
   }
 
   function saveGif() {
@@ -1353,7 +1547,7 @@
       enc.finish();
       var bytes = enc.bytesView();
       showSave(new Blob([bytes], { type: 'image/gif' }), '小票-' + (state.no || 'receipt') + '.gif', 'gif');
-      toast('动图好了，长按存进相册');
+      toast(IS_ANDROID ? '动图好了，点「保存到手机」' : '动图好了，长按存进相册');
       exporting = false;
     }).catch(function (e) { console.error('gif-err', (e&&e.stack)||e); toast('生成失败，检查一下网络后再试'); exporting = false; });
   }
@@ -1813,6 +2007,13 @@
 
     $('#printBtn').addEventListener('click', printWithPosition);
     $('#saveClose').addEventListener('click', closeSheet);
+    if (IS_ANDROID) {
+      /* 安卓的系统分享面板里没有「存到相册」，存文件靠下载：「下载文件」改叫「保存到手机」当主按钮，分享降为次要 */
+      $('#saveShare').textContent = '分享';
+      $('#saveShare').classList.remove('btn-primary'); $('#saveShare').classList.add('btn-ghost');
+      $('#saveDownload').textContent = '保存到手机';
+      $('#saveDownload').classList.remove('btn-ghost'); $('#saveDownload').classList.add('btn-primary');
+    }
     $('#saveSheet').addEventListener('click', function (e) { if (e.target && e.target.id === 'saveSheet') closeSheet(); });
     /* Esc 关掉当前打开的弹层（存相册 / 裁剪 / 价格表） */
     document.addEventListener('keydown', function (e) {
